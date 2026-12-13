@@ -6,6 +6,7 @@ namespace Enkap\OAuth\Services;
 
 use Camoo\Cache\Cache;
 use Camoo\Cache\CacheConfig;
+use Camoo\Cache\Exception\AppCacheException;
 use Enkap\OAuth\Enum\GrantType;
 use Enkap\OAuth\Enum\HttpStatus;
 use Enkap\OAuth\Exception\EnKapAccessTokenException;
@@ -48,6 +49,7 @@ final class OAuthService
                 'crypto_salt' => $cryptoSalt,
                 'encrypt' => true,
                 'serialize' => false,
+                'allow_serialized_classes' => false,
             ]));
         }
     }
@@ -151,7 +153,17 @@ final class OAuthService
         }
 
         if ($this->cache !== null) {
-            $cached = $this->cache->read($tokenCacheKey);
+            try {
+                $cached = $this->cache->read($tokenCacheKey);
+            } catch (AppCacheException) {
+                try {
+                    $this->cache->delete($tokenCacheKey);
+                } catch (Throwable) {
+                }
+
+                return null;
+            }
+
             if (is_string($cached) && $cached !== '') {
                 return $cached;
             }

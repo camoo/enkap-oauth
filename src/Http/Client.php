@@ -329,7 +329,7 @@ class Client
 
     protected function getAPIInfo(): string
     {
-        return sprintf(static::USER_AGENT_STRING, Helper::getPackageVersion());
+        return sprintf(self::USER_AGENT_STRING, Helper::getPackageVersion());
     }
 
     /** * Get request instance
