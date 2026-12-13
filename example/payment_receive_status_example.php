@@ -20,84 +20,142 @@ declare(strict_types=1);
  *   returned to the response of your Order submission.
  */
 
-//Receive STATUS Information.
+// Receive STATUS Information.
+// E-nkap sends a PUT request with JSON body {"status":"[txStatus]"} to /notify/{merchantReferenceId}.
 
-$status = $_REQUEST['status'];
-
-$referenceId = \Enkap\OAuth\Lib\Helper::getOderMerchantIdFromUrl();
+use Enkap\OAuth\Enum\PaymentStatus;
+use Enkap\OAuth\Lib\Helper;
+use Enkap\OAuth\Lib\Json;
+use Enkap\OAuth\Model\Payment;
+use Enkap\OAuth\Services\PaymentService;
+use Enkap\OAuth\Services\StatusService;
 
 const BAD_REQUEST = 'HTTP/1.1 400 Bad Request';
-//Check if all data was received and return error if any data is missing.
+const UNAUTHORIZED = 'HTTP/1.1 401 Unauthorized';
+const METHOD_NOT_ALLOWED = 'HTTP/1.1 405 Method Not Allowed';
 
-if (empty($status)) {
+if (strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? '')) !== 'PUT') {
+    header(METHOD_NOT_ALLOWED, true, 405);
+    die();
+}
+
+// Verify high-entropy shared webhook secret configured in your notification URL query/header
+$expectedSecret = (string)($_ENV['ENKAP_WEBHOOK_SECRET'] ?? '');
+$providedSecret = (string)($_SERVER['HTTP_X_ENKAP_WEBHOOK_SECRET'] ?? ($_GET['token'] ?? ''));
+if ($expectedSecret === '' || $providedSecret === '' || !hash_equals($expectedSecret, $providedSecret)) {
+    header(UNAUTHORIZED, true, 401);
+    die();
+}
+
+$referenceId = Helper::getOderMerchantIdFromUrl();
+$rawBody = (string)file_get_contents('php://input');
+
+if ($referenceId === '' || $rawBody === '') {
+    header(BAD_REQUEST, true, 400);
+    die();
+}
+
+try {
+    $payload = (new Json($rawBody))->decode();
+} catch (Throwable) {
+    header(BAD_REQUEST, true, 400);
+    die();
+}
+
+$reportedStatus = is_string($payload['status'] ?? null) ? $payload['status'] : '';
+if ($reportedStatus === '' || !PaymentStatus::isValidStatus($reportedStatus)) {
     header(BAD_REQUEST, true, 400);
     die();
 }
 
 /**
- * IMPORTANT: Cross-check data received from Automatic Status Forwarding with the data you stored at Order submission.
+ * IMPORTANT: Never trust the status reported by an incoming webhook request directly.
+ * Always verify the authoritative payment status, amount, and currency server-to-server against E-nkap
+ * before updating your database.
  */
-/*Check Status data with Order data in your storage. If the unique id has no matching record in the storage
-discard Order data.
+$consumerKey = (string)($_ENV['ENKAP_CONSUMER_KEY'] ?? '');
+$consumerSecret = (string)($_ENV['ENKAP_CONSUMER_SECRET'] ?? '');
+$sandbox = filter_var($_ENV['ENKAP_SANDBOX'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
-If there is a match, update record of Order with the new status information.
-Store data to persistent storage.
+if ($consumerKey === '' || $consumerSecret === '') {
+    header('HTTP/1.1 500 Internal Server Error', true, 500);
+    die();
+}
 
-in this example we use PDO connector to a mysql database. In order for this example to work:
+try {
+    $statusService = new StatusService($consumerKey, $consumerSecret, $sandbox);
+    $verifiedStatus = $statusService->getByOrderMerchantId($referenceId)->getCurrent();
 
-i.  $pdo should be the PDO database connector.
-ii. Messages should be stored to database table named enkap_payments
-iii.    enkap_payments should have the following structure (PS: this definition requires MySQL version 5.7 at least):
+    $paymentService = new PaymentService($consumerKey, $consumerSecret, $sandbox);
+    /** @var Payment $verifiedPayment */
+    $verifiedPayment = $paymentService->getByOrderMerchantId($referenceId);
+    $verifiedOrder = $verifiedPayment->getOrder();
+} catch (Throwable) {
+    header('HTTP/1.1 502 Bad Gateway', true, 502);
+    die();
+}
 
-CREATE TABLE `enkap_payments`
-(
-    id                    int unsigned  NOT NULL AUTO_INCREMENT,
-    currency              varchar(5)             default 'XAF',
-    country_code          varchar(3)             default 'CM',
-    customer_name         varchar(200)           DEFAULT NULL,
-    description           varchar(200)           DEFAULT NULL,
-    email                 varchar(128)           DEFAULT NULL,
-    client_ip             varbinary(64) NOT NULL DEFAULT '0.0.0.0',
-    user_id               int           NOT NULL DEFAULT '0',
-    items                 json,
-    merchant_reference_id char(36)      NOT NULL DEFAULT '',
-    order_transaction_id  varchar(128)           DEFAULT NULL,
-    opt_ref_one           text,
-    opt_ref_two           text,
-    expiry_date           datetime      NOT NULL DEFAULT '2021-05-20 00:00:00',
-    order_date            datetime      NOT NULL DEFAULT '2021-05-20 00:00:00',
-    phone_number          int           NOT NULL DEFAULT '0',
-    total_amount          decimal(32, 2)         DEFAULT '0.00',
-    status                varchar(50)            DEFAULT NULL,
-    status_date           datetime      NOT NULL DEFAULT '2021-05-20 00:00:00',
-    created_at            timestamp     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at            timestamp     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (id),
-    KEY index_user_id (user_id),
-    UNIQUE KEY index_merchant_reference_id (merchant_reference_id),
-    UNIQUE KEY index_order_transaction_id (order_transaction_id)
-) ENGINE = InnoDB
-  DEFAULT CHARSET = utf8;
-*/
-
-/*Check if DLR data match with a message sent*/
-/** @var PDO $pdo */
-$stmt = $pdo->prepare('SELECT * FROM `enkap_payments` WHERE `merchant_reference_id` = ?');
-$stmt->execute([$referenceId]);
-
-if ($stmt->rowCount() > 0) {
-    /*If YES update the matching record with the DLR data*/
-    $row = $stmt->fetch();
-    $stmt = $pdo->prepare('UPDATE `enkap_payments` SET `status` = ?, `status_date` = NOW() WHERE `id` = ?');
-    if (!$stmt->execute([$status, $row['id']])) {
-        /*If update failed, return error*/
-        header(BAD_REQUEST, true, 400);
-    } else {
-        /*If update was successful, return ok*/
-        header('HTTP/1.1 200 OK', true, 200);
-    }
-} else {
-    /*If NO matching record for DLR data was found, return error*/
+if ($verifiedStatus === PaymentStatus::UNKNOWN_STATUS || $verifiedOrder === null) {
     header(BAD_REQUEST, true, 400);
+    die();
+}
+
+$terminalStatuses = [
+    PaymentStatus::CONFIRMED_STATUS->value,
+    PaymentStatus::REFUNDED_STATUS->value,
+    PaymentStatus::CANCELED_STATUS->value,
+    PaymentStatus::FAILED_STATUS->value,
+    PaymentStatus::EXPIRED_STATUS->value,
+];
+
+/* Cross-check verified status, amount, and currency with stored payment order inside a transaction */
+/** @var PDO $pdo */
+$pdo->beginTransaction();
+try {
+    $stmt = $pdo->prepare(
+        'SELECT `id`, `status`, `total_amount`, `currency` FROM `enkap_payments` WHERE `merchant_reference_id` = ? FOR UPDATE'
+    );
+    $stmt->execute([$referenceId]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($row === false) {
+        $pdo->rollBack();
+        header(BAD_REQUEST, true, 400);
+        die();
+    }
+
+    // Verify amount and currency match the stored order before accepting any status update
+    $expectedAmount = (float)$row['total_amount'];
+    $expectedCurrency = strtoupper((string)$row['currency']);
+    $actualAmount = (float)$verifiedOrder->getTotalAmount();
+    $actualCurrency = strtoupper((string)$verifiedOrder->getCurrency());
+
+    if (abs($expectedAmount - $actualAmount) > 0.01 || $expectedCurrency !== $actualCurrency) {
+        $pdo->rollBack();
+        header(BAD_REQUEST, true, 400);
+        die();
+    }
+
+    // Idempotency guard: do not overwrite terminal payment statuses
+    if (in_array((string)$row['status'], $terminalStatuses, true)) {
+        $pdo->commit();
+        header('HTTP/1.1 200 OK', true, 200);
+        die();
+    }
+
+    $update = $pdo->prepare('UPDATE `enkap_payments` SET `status` = ?, `status_date` = NOW() WHERE `id` = ?');
+    if (!$update->execute([$verifiedStatus->value, $row['id']])) {
+        $pdo->rollBack();
+        header(BAD_REQUEST, true, 400);
+        die();
+    }
+
+    $pdo->commit();
+    header('HTTP/1.1 200 OK', true, 200);
+} catch (Throwable) {
+    if ($pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    header('HTTP/1.1 500 Internal Server Error', true, 500);
 }
 die();

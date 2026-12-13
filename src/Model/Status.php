@@ -32,7 +32,8 @@ class Status extends BaseModel
         $status = $this->modelData['status'] ?? null;
 
         if ($status === null || !PaymentStatus::isValidStatus($status)) {
-            error_log(sprintf('[Status] Invalid ENKAP status value encountered: "%s"', $status));
+            $safeStatus = substr((string)preg_replace('/[\x00-\x1F\x7F]/', '', (string)$status), 0, 64);
+            error_log(sprintf('[Status] Invalid ENKAP status value encountered: "%s"', $safeStatus));
 
             return PaymentStatus::UNKNOWN_STATUS;
         }

@@ -25,6 +25,15 @@ final class Helper
 
     private const PACKAGE_NAME = 'camoo/enkap-oauth';
 
+    /** @var string[] */
+    private const DEFAULT_ALLOWED_REDIRECT_HOSTS = [
+        'enkap.cm',
+        'enkap-staging.maviance.info',
+    ];
+
+    /**
+     * @deprecated Use context-appropriate escaping (e.g. Helper::escapeHtml()) and strict allowlist validation instead.
+     */
     public static function satanise(mixed $str, bool $keep_newlines = false): array|string
     {
         if (is_object($str) || is_array($str)) {
@@ -34,32 +43,22 @@ final class Helper
         if (!mb_check_encoding($filtered, 'UTF-8')) {
             return '';
         }
-        if (str_contains($filtered, '<')) {
-            $callback = function ($match) {
-                if (!str_contains($match[0], '>')) {
-                    return htmlentities($match[0], ENT_QUOTES | ENT_IGNORE, 'UTF-8');
-                }
 
-                return $match[0];
-            };
-            $filtered = preg_replace_callback('%<[^>]*?((?=<)|>|$)%', $callback, $filtered);
-            $filtered = self::stripAllTags($filtered);
-            $filtered = str_replace("<\n", "&lt;\n", $filtered);
-        }
+        // Remove ASCII control characters (preserving \n and \r when $keep_newlines is true)
+        $controlPattern = $keep_newlines ? '/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/' : '/[\x00-\x1F\x7F]/';
+        $filtered = (string)preg_replace($controlPattern, ' ', $filtered);
+
         if (!$keep_newlines) {
-            $filtered = preg_replace('/[\r\n\t ]+/', ' ', $filtered);
-        }
-        $filtered = trim($filtered);
-        $found = false;
-        while (preg_match('/%[a-f0-9]{2}/i', $filtered, $match)) {
-            $filtered = str_replace($match[0], '', $filtered);
-            $found = true;
-        }
-        if ($found) {
-            $filtered = trim(preg_replace('/ +/', ' ', $filtered));
+            $filtered = (string)preg_replace('/[\r\n\t ]+/', ' ', $filtered);
         }
 
-        return $filtered;
+        return self::escapeHtml(trim($filtered));
+    }
+
+    /** Context-safe HTML escaping for UTF-8 strings. */
+    public static function escapeHtml(string $value): string
+    {
+        return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
     /**
@@ -68,7 +67,7 @@ final class Helper
      */
     public static function encrypt(string $plaintext, bool $raw_binary = false): string
     {
-        $key = Key::loadFromAsciiSafeString($_ENV['CRYPTO_SALT']);
+        $key = self::loadCryptoKey();
 
         return Crypto::encrypt($plaintext, $key, $raw_binary);
     }
@@ -80,22 +79,27 @@ final class Helper
      */
     public static function decrypt(string $ciphertext, bool $raw_binary = false): string
     {
-        $key = Key::loadFromAsciiSafeString($_ENV['CRYPTO_SALT']);
+        $key = self::loadCryptoKey();
 
         return Crypto::decrypt($ciphertext, $key, $raw_binary);
     }
 
-    /** @param string $destination URL to redirect to */
-    public static function redirect(string $destination, bool $permanent): void
-    {
-        if (mb_strpos($destination, '://') === false) {
-            if (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off') {
-                $protocol = 'http';
-            } else {
-                $protocol = 'https';
-            }
-            $destination = $protocol . '://' . $_SERVER['HTTP_HOST'] . $destination;
-        }
+    /**
+     * Safely redirect to a validated relative path or trusted HTTPS destination.
+     *
+     * @param string   $destination  URL or relative path to redirect to
+     * @param bool     $permanent    Send 301 if true, 302 otherwise
+     * @param string[] $allowedHosts Optional allowlist of trusted target hosts (defaults to E-nkap domains)
+     * @param bool     $terminate    Terminate script execution immediately after sending headers
+     */
+    public static function redirect(
+        string $destination,
+        bool $permanent = false,
+        array $allowedHosts = [],
+        bool $terminate = false
+    ): void {
+        $validatedDestination = self::validateRedirectDestination($destination, $allowedHosts);
+
         if ($permanent) {
             $code = 301;
             $message = $code . ' Moved Permanently';
@@ -103,9 +107,81 @@ final class Helper
             $code = 302;
             $message = $code . ' Found';
         }
-        header('HTTP/' . $_SERVER['SERVER_PROTOCOL'] . ' ' . $message, true, $code);
+
+        $serverProtocol = (string)($_SERVER['SERVER_PROTOCOL'] ?? 'HTTP/1.1');
+        if (preg_match('#^HTTP/\d\.\d$#', $serverProtocol) !== 1) {
+            $serverProtocol = 'HTTP/1.1';
+        }
+
+        header($serverProtocol . ' ' . $message, true, $code);
         header('Status: ' . $message, true, $code);
-        header('Location: ' . $destination);
+        header('Location: ' . $validatedDestination);
+
+        if ($terminate) {
+            self::exitOrDie();
+        }
+    }
+
+    /**
+     * Validate a redirect destination to prevent open redirects, unsafe schemes, and header injection.
+     *
+     * @param string[] $allowedHosts
+     */
+    public static function validateRedirectDestination(string $destination, array $allowedHosts = []): string
+    {
+        $destination = trim($destination);
+        if ($destination === '' || preg_match('/[\r\n\0]/', $destination) === 1) {
+            throw new EnkapException('Invalid redirect destination.');
+        }
+
+        // Reject protocol-relative URLs (e.g., //evil.example)
+        if (str_starts_with($destination, '//')) {
+            throw new EnkapException('Protocol-relative redirect destinations are not allowed.');
+        }
+
+        // Allow safe root-relative paths without interpolating untrusted HTTP_HOST
+        if (str_starts_with($destination, '/')) {
+            return $destination;
+        }
+
+        $parsed = parse_url($destination);
+        if ($parsed === false || empty($parsed['scheme']) || empty($parsed['host'])) {
+            throw new EnkapException('Invalid redirect URL.');
+        }
+
+        if (strtolower($parsed['scheme']) !== 'https') {
+            throw new EnkapException('Only HTTPS redirect destinations are allowed.');
+        }
+
+        $host = strtolower($parsed['host']);
+        $trustedHosts = $allowedHosts !== [] ? $allowedHosts : self::DEFAULT_ALLOWED_REDIRECT_HOSTS;
+        $isAllowed = false;
+        foreach ($trustedHosts as $allowedHost) {
+            $normalizedAllowed = ltrim(strtolower(trim($allowedHost)), '.');
+            if ($normalizedAllowed === '') {
+                continue;
+            }
+            if ($host === $normalizedAllowed || str_ends_with($host, '.' . $normalizedAllowed)) {
+                $isAllowed = true;
+                break;
+            }
+        }
+
+        if (!$isAllowed) {
+            throw new EnkapException(sprintf('Untrusted redirect host: %s', $host));
+        }
+
+        return $destination;
+    }
+
+    /** Generate a cryptographically secure UUIDv4 merchant reference ID. */
+    public static function generateMerchantReference(): string
+    {
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($bytes), 4));
     }
 
     /** Exit function */
@@ -116,18 +192,27 @@ final class Helper
     }
 
     /** @throws EnvironmentIsBrokenException */
-    public static function createEnvFile(): void
+    public static function createEnvFile(?string $envFile = null, bool $overwrite = false): void
     {
+        $targetFile = $envFile ?? (dirname(__DIR__, 2) . '/config/.env');
+
+        if (!$overwrite && file_exists($targetFile)) {
+            throw new EnkapException('.env file already exists; pass $overwrite = true to replace it.');
+        }
+
         $key = Key::createNewRandomKey();
         $salt = $key->saveToAsciiSafeString();
         $content = sprintf('CRYPTO_SALT="%s"' . PHP_EOL, $salt);
 
-        $envFile = dirname(__DIR__, 2) . '/config/.env';
-
-        $result = file_put_contents($envFile, $content);
-
-        if ($result === false) {
-            throw new EnkapException('.env File could not be created');
+        $previousUmask = umask(0077);
+        try {
+            $result = file_put_contents($targetFile, $content, LOCK_EX);
+            if ($result === false) {
+                throw new EnkapException('.env File could not be created');
+            }
+            @chmod($targetFile, 0600);
+        } finally {
+            umask($previousUmask);
         }
     }
 
@@ -201,26 +286,44 @@ final class Helper
         return $str;
     }
 
-    public static function getOderMerchantIdFromUrl(): string
+    public static function getOderMerchantIdFromUrl(?string $requestUri = null): string
     {
-        if (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off') {
-            $protocol = 'http';
-        } else {
-            $protocol = 'https';
+        $uri = $requestUri ?? (string)($_SERVER['REQUEST_URI'] ?? '');
+        if ($uri === '') {
+            return '';
         }
-        $url = $protocol . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
-        $urlPath = rtrim(parse_url($url, PHP_URL_PATH), '/');
-        $urlExploded = explode('/', $urlPath);
-        $referenceId = array_pop($urlExploded);
 
-        return self::satanise($referenceId);
+        $parsedPath = parse_url($uri, PHP_URL_PATH);
+        if (!is_string($parsedPath) || $parsedPath === '') {
+            return '';
+        }
+
+        $urlPath = rtrim($parsedPath, '/');
+        if ($urlPath === '') {
+            return '';
+        }
+
+        $urlExploded = explode('/', $urlPath);
+        $referenceId = rawurldecode((string)array_pop($urlExploded));
+
+        if (preg_match('/^[A-Za-z0-9._-]{1,128}$/', $referenceId) !== 1) {
+            return '';
+        }
+
+        return $referenceId;
     }
 
-    private static function stripAllTags(string $string): string
+    /**
+     * @throws EnvironmentIsBrokenException
+     * @throws BadFormatException
+     */
+    private static function loadCryptoKey(): Key
     {
-        $string = preg_replace('@<(script|style)[^>]*?>.*?</\\1>@si', '', $string);
-        $string = strip_tags($string);
+        $cryptoSalt = $_ENV['CRYPTO_SALT'] ?? null;
+        if (!is_string($cryptoSalt) || $cryptoSalt === '') {
+            throw new EnkapException('CRYPTO_SALT environment variable is not configured.');
+        }
 
-        return trim($string);
+        return Key::loadFromAsciiSafeString($cryptoSalt);
     }
 }

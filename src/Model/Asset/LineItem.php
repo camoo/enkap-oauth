@@ -76,12 +76,12 @@ class LineItem extends BaseModel
         return $this;
     }
 
-    public function getQuantity(): string
+    public function getQuantity(): int|string
     {
         return $this->modelData['quantity'];
     }
 
-    public function setQuantity(string $value): LineItem
+    public function setQuantity(int|string $value): LineItem
     {
         $this->propertyUpdated('quantity', $value);
         $this->modelData['quantity'] = $value;

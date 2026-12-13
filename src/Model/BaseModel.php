@@ -334,6 +334,10 @@ abstract class BaseModel implements ModelInterface
 
                 return new DateTime($value, $timezone);
             case self::PROPERTY_TYPE_OBJECT:
+                if (!is_string($phpType) || !class_exists($phpType) || !is_subclass_of($phpType, self::class)) {
+                    throw new EnkapException('Invalid object model type specified for casting.');
+                }
+
                 /** @var self $instance */
                 $instance = new $phpType();
                 $instance->fromStringArray($value);

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Enkap\OAuth\Model;
 
 use Enkap\OAuth\Enum\HttpRequestType;
+use Enkap\OAuth\Exception\EnkapException;
 
 /**
  * @property string $notification_url
@@ -70,5 +71,37 @@ class CallbackUrl extends BaseModel
     public function getResourceURI(): string
     {
         return '/api/order/setup';
+    }
+
+    public function validate(bool $check_children = true): bool
+    {
+        parent::validate($check_children);
+
+        $isSandbox = $this->client?->getSandbox() === true;
+        $this->assertValidCallbackUrl('notificationUrl', (string)$this->modelData['notificationUrl'], $isSandbox);
+        $this->assertValidCallbackUrl('returnUrl', (string)$this->modelData['returnUrl'], $isSandbox);
+
+        return true;
+    }
+
+    private function assertValidCallbackUrl(string $field, string $url, bool $allowLocalHttp): void
+    {
+        if (filter_var($url, FILTER_VALIDATE_URL) === false) {
+            throw new EnkapException(sprintf('CallbackUrl::$%s must be a valid URL.', $field));
+        }
+
+        $parsed = parse_url($url);
+        $scheme = strtolower((string)($parsed['scheme'] ?? ''));
+        $host = strtolower((string)($parsed['host'] ?? ''));
+
+        if ($scheme === 'https') {
+            return;
+        }
+
+        if ($allowLocalHttp && $scheme === 'http' && in_array($host, ['localhost', '127.0.0.1'], true)) {
+            return;
+        }
+
+        throw new EnkapException(sprintf('CallbackUrl::$%s must use HTTPS.', $field));
     }
 }
