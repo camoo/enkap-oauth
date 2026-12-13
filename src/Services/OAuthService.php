@@ -23,19 +23,33 @@ final class OAuthService
 
     private const TOKEN_EXPIRY_BUFFER = 60;
 
-    private Cache $cache;
+    private ?Cache $cache = null;
+
+    /** @var array<string, array{token: string, expires_at: int}> */
+    private array $memoryTokenCache = [];
 
     public function __construct(
         private readonly string $consumerKey,
         private readonly string $consumerSecret,
         private readonly bool $sandbox = false,
-        private readonly bool $clientDebug = false
+        private readonly bool $clientDebug = false,
+        ?Cache $cache = null,
+        private readonly ?Client $httpClient = null
     ) {
+        if ($cache !== null) {
+            $this->cache = $cache;
+
+            return;
+        }
+
         $cryptoSalt = $_ENV['CRYPTO_SALT'] ?? null;
-        $this->cache = new Cache(CacheConfig::fromArray([
-            'crypto_salt' => $cryptoSalt,
-            'encrypt' => $cryptoSalt !== null,
-        ]));
+        if (is_string($cryptoSalt) && $cryptoSalt !== '') {
+            $this->cache = new Cache(CacheConfig::fromArray([
+                'crypto_salt' => $cryptoSalt,
+                'encrypt' => true,
+                'serialize' => false,
+            ]));
+        }
     }
 
     /**
@@ -62,24 +76,20 @@ final class OAuthService
     public function getAccessToken(?GrantType $grant = null, array $params = []): string
     {
         $grant ??= $this->getGrantType();
-        // cache key includes env + grant + identity of the request
-        $cacheSuffix = $this->sandbox ? '_dev' : '_pro';
-        $cacheDiscriminator = match ($grant) {
-            GrantType::PASSWORD => $params['username'] ?? '',
-            GrantType::REFRESH_TOKEN => substr(hash('sha256', (string)($params['refresh_token'] ?? '')), 0, 16),
-            GrantType::AUTH_CODE => substr(hash('sha256', (string)($params['code'] ?? '')), 0, 16),
-            GrantType::TOKEN_EXCHANGE => substr(hash('sha256', ($params['subject_token'] ?? '') . '|' . ($params['audience'] ?? '')), 0, 16),
-            default => '',
-        };
+        $body = $this->buildBody($grant, $params);
+        $isCacheable = $grant === GrantType::CLIENT_CREDENTIALS;
+        $tokenCacheKey = $isCacheable ? $this->getTokenCacheKey($grant, $params) : null;
 
-        $tokenCacheKey = md5("\\Enkap\\OAuth\\token|{$grant->value}|{$cacheDiscriminator}") . $cacheSuffix;
-        if ($cached = $this->cache->read($tokenCacheKey)) {
-            return $cached;
+        if ($tokenCacheKey !== null) {
+            $cached = $this->readCachedToken($tokenCacheKey);
+            if ($cached !== null) {
+                return $cached;
+            }
         }
 
         try {
             /** @var Token|null $response */
-            $response = $this->apiCall($grant, $params);
+            $response = $this->apiCall($body);
         } catch (Throwable $exception) {
             throw new EnKapAccessTokenException($exception->getMessage(), (int)$exception->getCode(), $exception);
         }
@@ -89,10 +99,75 @@ final class OAuthService
         }
 
         $accessToken = $response->getAccessToken();
-        $ttl = max(1, $response->getExpiresIn() - self::TOKEN_EXPIRY_BUFFER);
-        $this->cache->write($tokenCacheKey, $accessToken, $ttl);
+        if ($tokenCacheKey !== null) {
+            $ttl = max(1, $response->getExpiresIn() - self::TOKEN_EXPIRY_BUFFER);
+            $this->writeCachedToken($tokenCacheKey, $accessToken, $ttl);
+        }
 
         return $accessToken;
+    }
+
+    /**
+     * Build a client-, environment-, grant-, and scope-isolated cache key.
+     *
+     * @param array<string, mixed> $params
+     */
+    public function getTokenCacheKey(?GrantType $grant = null, array $params = []): string
+    {
+        $grant ??= $this->getGrantType();
+        $cacheSuffix = $this->sandbox ? '_dev' : '_pro';
+        $scope = (string)preg_replace('/\s+/', ' ', trim((string)($params['scope'] ?? '')));
+        $credentialFingerprint = hash_hmac('sha256', $this->consumerKey, $this->consumerSecret);
+
+        return hash('sha256', implode('|', [
+            'Enkap\\OAuth\\token',
+            $cacheSuffix,
+            $grant->value,
+            $credentialFingerprint,
+            $scope,
+        ]));
+    }
+
+    /**
+     * Invalidate cached access tokens for this client and grant/scope.
+     *
+     * @param array<string, mixed> $params
+     */
+    public function invalidateTokenCache(?GrantType $grant = null, array $params = []): void
+    {
+        $tokenCacheKey = $this->getTokenCacheKey($grant, $params);
+        unset($this->memoryTokenCache[$tokenCacheKey]);
+        $this->cache?->delete($tokenCacheKey);
+    }
+
+    private function readCachedToken(string $tokenCacheKey): ?string
+    {
+        if (isset($this->memoryTokenCache[$tokenCacheKey])) {
+            $entry = $this->memoryTokenCache[$tokenCacheKey];
+            if ($entry['expires_at'] > time()) {
+                return $entry['token'];
+            }
+            unset($this->memoryTokenCache[$tokenCacheKey]);
+        }
+
+        if ($this->cache !== null) {
+            $cached = $this->cache->read($tokenCacheKey);
+            if (is_string($cached) && $cached !== '') {
+                return $cached;
+            }
+        }
+
+        return null;
+    }
+
+    private function writeCachedToken(string $tokenCacheKey, string $accessToken, int $ttl): void
+    {
+        $this->memoryTokenCache[$tokenCacheKey] = [
+            'token' => $accessToken,
+            'expires_at' => time() + $ttl,
+        ];
+
+        $this->cache?->write($tokenCacheKey, $accessToken, $ttl);
     }
 
     private function getGrantType(): GrantType
@@ -107,6 +182,10 @@ final class OAuthService
 
     private function getClient(): Client
     {
+        if ($this->httpClient !== null) {
+            return $this->httpClient;
+        }
+
         $client = ClientFactory::create($this, self::DEFAULT_TYPE);
         $client->setSandbox($this->sandbox);
         $client->setDebug($this->clientDebug);
@@ -114,16 +193,15 @@ final class OAuthService
         return $client;
     }
 
-    private function apiCall(GrantType $grant, array $params): ?ModelInterface
+    /** @param array<string, string> $body */
+    private function apiCall(array $body): ?ModelInterface
     {
         $header = [
             'Authorization' => 'Basic ' . base64_encode(sprintf('%s:%s', $this->consumerKey, $this->consumerSecret)),
             'Content-Type' => 'application/x-www-form-urlencoded',
         ];
 
-        $body = $this->buildBody($grant, $params);
-
-        $response = $this->getClient()->post('/token?' . http_build_query($body), [], $header);
+        $response = $this->getClient()->post('/token', $body, $header);
 
         if ($response->getStatusCode() !== HttpStatus::OK->value) {
             return null;

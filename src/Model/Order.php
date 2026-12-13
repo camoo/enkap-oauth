@@ -6,6 +6,7 @@ namespace Enkap\OAuth\Model;
 
 use DateTimeInterface;
 use Enkap\OAuth\Enum\HttpRequestType;
+use Enkap\OAuth\Exception\EnkapException;
 use Enkap\OAuth\Http\ModelResponse;
 use Enkap\OAuth\Model\Asset\LineItem;
 use Enkap\OAuth\Model\Asset\OID;
@@ -33,7 +34,9 @@ class Order extends BaseModel
 {
     private const MODEL_NAME = 'Order';
 
-    private string $uri = '/api/order';
+    private const BASE_URI = '/api/order';
+
+    private string $uri = self::BASE_URI;
 
     public function getModelName(): string
     {
@@ -277,6 +280,18 @@ class Order extends BaseModel
         return $this->modelData['orderTransactionId'];
     }
 
+    public function setOrderTransactionId(string $value): Order
+    {
+        if (preg_match('/^[A-Za-z0-9_-]{1,128}$/', $value) !== 1) {
+            throw new EnkapException('Invalid orderTransactionId format.');
+        }
+
+        $this->propertyUpdated('orderTransactionId', $value);
+        $this->modelData['orderTransactionId'] = $value;
+
+        return $this;
+    }
+
     public function getRedirectUrl(): string
     {
         return $this->modelData['redirectUrl'];
@@ -287,10 +302,62 @@ class Order extends BaseModel
         return $this->uri;
     }
 
+    public function validate(bool $check_children = true): bool
+    {
+        parent::validate($check_children);
+
+        if (isset($this->modelData['totalAmount'])) {
+            $amount = (float)$this->modelData['totalAmount'];
+            if (!is_finite($amount) || $amount <= 0.0) {
+                throw new EnkapException('Order::$totalAmount must be a positive number.');
+            }
+
+            if (isset($this->modelData['items']) && $this->modelData['items'] instanceof Collection && !$this->modelData['items']->empty()) {
+                $subtotalSum = 0.0;
+                $allItemsHaveSubtotal = true;
+
+                foreach ($this->modelData['items'] as $item) {
+                    if (!$item instanceof LineItem) {
+                        continue;
+                    }
+                    if ($item->has('unitCost') && ((float)$item->getUnitCost() < 0.0 || !is_finite((float)$item->getUnitCost()))) {
+                        throw new EnkapException('LineItem::$unitCost must be a non-negative finite number.');
+                    }
+                    if ($item->has('quantity') && (int)$item->getQuantity() <= 0) {
+                        throw new EnkapException('LineItem::$quantity must be a positive integer.');
+                    }
+                    if ($item->has('subTotal')) {
+                        $subTotal = (float)$item->getSubTotal();
+                        if (!is_finite($subTotal) || $subTotal < 0.0) {
+                            throw new EnkapException('LineItem::$subTotal must be a non-negative finite number.');
+                        }
+                        $subtotalSum += $subTotal;
+                    } else {
+                        $allItemsHaveSubtotal = false;
+                    }
+                }
+
+                if ($allItemsHaveSubtotal && abs($subtotalSum - $amount) > 0.01) {
+                    throw new EnkapException('Order::$totalAmount does not match the sum of line item subtotals.');
+                }
+            }
+        }
+
+        return true;
+    }
+
     public function delete(): ModelResponse
     {
-        $this->uri .= '/' . $this->getOrderTransactionId();
+        $transactionId = $this->modelData['orderTransactionId'] ?? '';
+        if (!is_string($transactionId) || preg_match('/^[A-Za-z0-9_-]{1,128}$/', $transactionId) !== 1) {
+            throw new EnkapException('Invalid orderTransactionId for delete request.');
+        }
 
-        return parent::delete();
+        $this->uri = self::BASE_URI . '/' . rawurlencode($transactionId);
+        try {
+            return parent::delete();
+        } finally {
+            $this->uri = self::BASE_URI;
+        }
     }
 }

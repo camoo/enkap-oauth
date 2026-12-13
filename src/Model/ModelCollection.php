@@ -6,9 +6,9 @@ namespace Enkap\OAuth\Model;
 
 use ArrayIterator;
 use Countable;
+use Enkap\OAuth\Exception\EnkapException;
 use Enkap\OAuth\Exception\EnkapModelNotFoundException;
 use Enkap\OAuth\Interfaces\ModelInterface;
-use Enkap\OAuth\Lib\Json;
 use IteratorAggregate;
 
 class ModelCollection implements IteratorAggregate, Countable
@@ -36,12 +36,15 @@ class ModelCollection implements IteratorAggregate, Countable
             return;
         }
 
-        if (!empty($item->message)) {
-            $json = new Json($item->message);
-            $item = $json->decode();
+        if (preg_match('/^[A-Za-z][A-Za-z0-9_]*$/', $returnType) !== 1) {
+            throw new EnkapException(sprintf('Invalid model return type: %s', $returnType));
         }
 
         $class = __NAMESPACE__ . '\\' . $returnType;
+        if (!class_exists($class) || !is_subclass_of($class, ModelInterface::class)) {
+            throw new EnkapException(sprintf('Model class %s cannot be instantiated.', $class));
+        }
+
         $model = new $class();
         $model->fromStringArray($item);
         $this->values[] = $model;

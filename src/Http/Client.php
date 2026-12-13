@@ -20,6 +20,7 @@ use Enkap\OAuth\Model\ModelCollection;
 use Enkap\OAuth\Services\OAuthService;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\UriInterface;
+use Psr\Log\LoggerInterface;
 use Throwable;
 use Valitron\Validator;
 
@@ -56,8 +57,25 @@ class Client
     /** Debug switch (default set to false) */
     private bool $debug = false;
 
-    /** Debug file location (log to STDOUT by default) */
-    private string $debugFile = 'php://output';
+    /** Debug file location (must be explicitly configured to avoid leaking secrets to php://output) */
+    private ?string $debugFile = null;
+
+    private ?LoggerInterface $logger = null;
+
+    /** @var string[] */
+    private const SENSITIVE_KEYS = [
+        'authorization',
+        'password',
+        'refresh_token',
+        'code',
+        'code_verifier',
+        'assertion',
+        'saml_assertion',
+        'subject_token',
+        'actor_token',
+        'access_token',
+        'client_secret',
+    ];
 
     /** @var string[] */
     private array $headers = [];
@@ -100,7 +118,7 @@ class Client
         $this->returnType = $this->returnType ?? $model->getModelName();
         $suffix = $uri ?? $model->getResourceURI();
 
-        $suffix = DIRECTORY_SEPARATOR . Endpoint::API_VERSION->value . $suffix;
+        $suffix = '/' . Endpoint::API_VERSION->value . $suffix;
 
         $uri = sprintf('/purchase%s', $suffix);
         $header = [
@@ -113,7 +131,9 @@ class Client
 
     public function save(ModelInterface $model, bool $delete = false, ?ClientInterface $client = null): ModelResponse
     {
-        $model->validate();
+        if ($delete !== true) {
+            $model->validate();
+        }
         $header = [
             'Authorization' => sprintf('Bearer %s', $this->authService->getAccessToken()),
             'Content-Type' => 'application/json',
@@ -128,7 +148,7 @@ class Client
         }
 
         $suffix = $model->getResourceURI();
-        $suffix = DIRECTORY_SEPARATOR . Endpoint::API_VERSION->value . $suffix;
+        $suffix = '/' . Endpoint::API_VERSION->value . $suffix;
 
         $uri = sprintf('/purchase%s', $suffix);
 
@@ -145,6 +165,49 @@ class Client
     public function setDebug(bool $debug): void
     {
         $this->debug = $debug;
+    }
+
+    public function setDebugFile(string $debugFile): void
+    {
+        $trimmed = trim($debugFile);
+        if ($trimmed === '' || str_contains($trimmed, '://') || preg_match('/[\r\n\0]/', $trimmed) === 1) {
+            throw new EnkapException('Debug file must be a local file path and cannot use stream wrappers.');
+        }
+
+        $this->debugFile = $trimmed;
+    }
+
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Redact sensitive headers/fields prior to debug logging.
+     *
+     * @param array<string, mixed> $values
+     *
+     * @return array<string, mixed>
+     */
+    public static function redactSensitiveValues(array $values): array
+    {
+        $redacted = [];
+        foreach ($values as $key => $value) {
+            if (is_string($key) && in_array(strtolower($key), self::SENSITIVE_KEYS, true)) {
+                $redacted[$key] = '[REDACTED]';
+            } elseif (is_array($value)) {
+                $redacted[$key] = self::redactSensitiveValues($value);
+            } else {
+                $redacted[$key] = $value;
+            }
+        }
+
+        return $redacted;
+    }
+
+    public function getAuthService(): OAuthService
+    {
+        return $this->authService;
     }
 
     public function setSandbox(bool $sandbox): void
@@ -174,9 +237,7 @@ class Client
         array $headers = [],
         ?ClientInterface $oClient = null
     ): ModelResponse {
-        $this->setHeader($headers);
-        //VALIDATE HEADERS
-        $hHeaders = $this->getHeaders();
+        $hHeaders = array_merge($this->getHeaders(), $headers);
         $sMethod = strtoupper($method->value);
 
         $mainUrl = $this->sandbox ? Endpoint::ENKAP_API_URL_SANDBOX : Endpoint::ENKAP_API_URL_LIVE;
@@ -192,15 +253,31 @@ class Client
         }
 
         $configuration = new Configuration(self::ENKAP_CLIENT_TIMEOUT);
-        $configuration->setDebug($this->getDebug());
-        $configuration->setDebugFile($this->debugFile);
+        if ($this->getDebug()) {
+            if ($this->logger !== null) {
+                $this->logger->debug('Enkap HTTP request', [
+                    'method' => $sMethod,
+                    'endpoint' => $endPoint,
+                    'headers' => self::redactSensitiveValues($hHeaders),
+                    'data' => self::redactSensitiveValues($data),
+                ]);
+            } elseif ($this->debugFile !== null) {
+                if (!file_exists($this->debugFile)) {
+                    $previousUmask = umask(0077);
+                    try {
+                        @touch($this->debugFile);
+                        @chmod($this->debugFile, 0600);
+                    } finally {
+                        umask($previousUmask);
+                    }
+                }
+                $configuration->setDebug(true);
+                $configuration->setDebugFile($this->debugFile);
+            }
+        }
 
         try {
             $client = null === $oClient ? new CamooClient($configuration) : $oClient;
-
-            if ($this->returnType === 'Token') {
-                $data = [];
-            }
 
             $request = $this->getRequest($configuration, $sMethod, $endPoint, $data, $hHeaders);
             $requestResponse = $client->sendRequest($request);
@@ -228,8 +305,8 @@ class Client
         } catch (Throwable $exception) {
             throw new EnkapHttpClientException(
                 $exception->getMessage(),
-                $exception->getCode(),
-                $exception->getPrevious()
+                (int)$exception->getCode(),
+                $exception
             );
         }
     }
@@ -237,7 +314,7 @@ class Client
     /** @param string[] $option */
     protected function setHeader(array $option = []): void
     {
-        $this->headers += $option;
+        $this->headers = array_merge($this->headers, $option);
     }
 
     /** @return string[] */
@@ -247,7 +324,7 @@ class Client
             'User-Agent' => $this->getUserAgentString(),
         ];
 
-        return $this->headers += $default;
+        return array_merge($default, $this->headers);
     }
 
     protected function getAPIInfo(): string
