@@ -16,7 +16,7 @@ class Response
 {
     private Json $jsonInstance;
 
-    /** @param string[] $headers */
+    /** @param array<string, string|string[]> $headers */
     public function __construct(
         private readonly string $content = '',
         private readonly int $statusCode = HttpStatus::OK->value,
@@ -35,6 +35,7 @@ class Response
         return $this->statusCode;
     }
 
+    /** @return array<string, string|string[]> */
     public function getHeaders(): array
     {
         return $this->headers;

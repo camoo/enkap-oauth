@@ -8,7 +8,7 @@ use Enkap\OAuth\Model\ModelCollection;
 
 readonly class ModelResponse
 {
-    /** @param  array|string[] $headers */
+    /** @param array<string, string|string[]> $headers */
     public function __construct(private ModelCollection $collection, private int $code, private array $headers)
     {
     }
@@ -18,7 +18,7 @@ readonly class ModelResponse
         return $this->code;
     }
 
-    /** @return array|string[] */
+    /** @return array<string, string|string[]> */
     public function getHeaders(): array
     {
         return $this->headers;
